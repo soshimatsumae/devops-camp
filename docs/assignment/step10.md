@@ -4,27 +4,163 @@ Step10の課題ページ([final-challenge/app/step10](https://devopscamp.reheart
 
 ## 1. 概要
 
-<!-- 今回追加した構成の特徴・採用したサービスを簡潔に書く -->
-
-TODO
-
 ## 2. インフラ構成図
 
 <!-- Step9の構成を発展させたインフラ構成図を画像で添付する -->
 
-TODO
+![インフラ構成図](../infra/architecture-step10.png)
+
+編集用の元ファイルは [architecture-step10.drawio](../infra/architecture-step10.drawio)。
 
 ## 3. 動作確認
 
 <!-- デプロイ後のURLに対する3種類の疎通確認(curl)の実行結果 -->
 
-TODO
+公開URLは、ALBのDNS名(`http://smatsumae-devops-camp-alb-545895023.ap-northeast-3.elb.amazonaws.com/`)。ALBがパスで振り分け、`/health`・`/auth/*`・`/tasks*`はGo APIのタスクへ送る。確認後に環境は削除したため、このURLは現在つながらない。
+
+```bash
+ALB=$(aws cloudformation describe-stacks --stack-name smatsumae-devops-camp-app --query "Stacks[0].Outputs[?OutputKey=='AlbDnsName'].OutputValue" --output text)
+```
+
+### 3-1. 疎通確認(ヘルスチェック)
+
+```text
+$ curl -i "http://$ALB/health"
+HTTP/1.1 200 OK
+Content-Type: application/json
+
+{"status":"ok"}
+```
+
+### 3-2. 書き込み確認(ユーザー登録・タスク作成)
+
+ユーザー登録とタスク作成がどちらも`201 Created`になり、RDSにデータが書き込まれた。
+
+```text
+$ curl -i -X POST "http://$ALB/auth/register" -H "Content-Type: application/json" \
+  -d '{"email":"test@example.com","password":"password123","name":"テスト"}'
+HTTP/1.1 201 Created
+Content-Type: application/json
+
+{"id":1,"email":"test@example.com","name":"テスト","created_at":"2026-12-03T02:45:11Z"}
+```
+
+ログインして受け取ったトークンを`TOKEN`に入れ、タスクを作成した。
+
+```text
+$ TOKEN=$(curl -s -X POST "http://$ALB/auth/login" -H "Content-Type: application/json" \
+  -d '{"email":"test@example.com","password":"password123"}' | sed -E 's/.*"access_token":"([^"]+)".*/\1/')
+$ curl -i -X POST "http://$ALB/tasks" -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"title":"ECS動作確認","estimated_hours":1.5}'
+HTTP/1.1 201 Created
+Content-Type: application/json
+
+{"id":1,"parent_id":null,"list_id":null,"title":"ECS動作確認","description":null,"status":"todo","estimated_hours":1.5,"actual_hours":null,"due_date":null,"completed_at":null,"created_at":"2026-12-03T02:45:28Z","updated_at":"2026-12-03T02:45:28Z"}
+```
+
+### 3-3. 読み取り確認(タスク一覧)
+
+書き込んだタスクを、RDSから読み取って返した。
+
+```text
+$ curl -i "http://$ALB/tasks" -H "Authorization: Bearer $TOKEN"
+HTTP/1.1 200 OK
+Content-Type: application/json
+
+{"data":[{"id":1,"parent_id":null,"list_id":null,"title":"ECS動作確認","description":null,"status":"todo","estimated_hours":1.5,"actual_hours":null,"due_date":null,"completed_at":null,"created_at":"2026-12-03T02:45:28Z","updated_at":"2026-12-03T02:45:28Z"}],"meta":{"page":1,"per_page":20,"total_count":1,"total_pages":1}}
+```
+
+### 3-4. フロントエンド(ブラウザ)
+
+ブラウザでALBのURLを開き、3-2で登録したユーザーでログインすると、curlで作ったタスク「ECS動作確認」(想定1.5h)が一覧に表示された。画面はNext.jsのタスク、データはGo APIのタスクとRDSから返っている。
+
+![ブラウザでの表示](./images/step10-web.png)
 
 ## 4. 机上確認
 
 <!-- 可用性・スケーリングの設定がわかる画面のスクリーンショットと、なぜ合格基準を満たしているか -->
 
-TODO
+### 4-1. 可用性: 1つのコンテナに障害が起きても処理が続く
+
+**設定画面**
+
+ECSのクラスター。Go API(`smatsumae-devops-camp-api`)とNext.js(`smatsumae-devops-camp-web`)のタスクが、それぞれ2つずつ実行中になっている。
+
+![ECSのタスク一覧](./images/step10-ecs-tasks.png)
+
+Go APIのターゲットグループ。2つのタスクが、別々のAZ(ap-northeast-3aとap-northeast-3c)でHealthyになっている。
+
+![ターゲットグループのターゲット](./images/step10-tg-targets.png)
+
+ALBのヘルスチェックの設定。30秒ごとに`/health`を呼び、3回続けて失敗したタスクを異常と判定する。
+
+![ターゲットグループのヘルスチェック](./images/step10-tg-healthcheck.png)
+
+**合格基準を満たしている理由**
+
+1つのタスクに障害が起きたときは、次の流れで処理が続く。
+
+1. ALBのヘルスチェックで、応答しないタスクが3回続けて失敗すると、異常と判定する(最大で約1分半)
+2. ALBは、異常なタスクへのリクエストの振り分けをやめ、もう1つの正常なタスクにだけ送る。そのため、利用者からはAPIが応答し続ける
+3. ECSのサービスは、タスクの数を常に2つ以上に保とうとする。異常になったタスクを止め、代わりの新しいタスクを自動で起動する
+4. 新しいタスクがヘルスチェックに2回続けて成功すると、ALBの振り分け先に戻る
+
+タスクは2つのAZに分けて置いているため、1つのAZ全体に障害が起きても、もう1つのAZのタスクで応答を続けられる。DBもRDSのMulti-AZ構成で、別のAZにスタンバイを持つ。
+
+**実際に試した結果**
+
+Go APIのタスクを1つ手動で止め(障害の代わり)、直後から3秒ごとに`/health`を20回(約1分)呼んだ。すべて`200`が返り、APIは応答し続けた。ECSのタスクを止めると、ECSはそのタスクを先にALBの振り分け先から外してから止めるため、止めている途中のタスクにリクエストが送られることもない。
+
+```text
+$ TASK=$(aws ecs list-tasks --cluster smatsumae-devops-camp-cluster --service-name smatsumae-devops-camp-api --query "taskArns[0]" --output text)
+$ aws ecs stop-task --cluster smatsumae-devops-camp-cluster --task "$TASK" --reason "availability test" --query "task.desiredStatus" --output text
+STOPPED
+$ for i in $(seq 1 20); do echo "$(date +%T) $(curl -s -o /dev/null -w '%{http_code}' http://$ALB/health)"; sleep 3; done
+12:43:58 200
+12:44:01 200
+12:44:04 200
+(中略。すべて200)
+12:44:53 200
+12:44:56 200
+```
+
+止めたタスクは、ECSが自動で補充した。次の画像は、1回目に止めたとき(12:40)のGo APIのサービスのイベント(下から古い順)。止めるタスクをALBの振り分け先から外し、処理中の通信が終わるのを待ってから止め、代わりのタスクを1つ起動してALBに登録し、約1分で元の2つの状態(steady state)に戻っている。
+
+![ECSのサービスのイベント](./images/step10-ecs-events.png)
+
+### 4-2. スケーリング: 需要に応じてコンテナの数を増減する
+
+**設定画面**
+
+Go APIのサービスのAuto Scaling。タスク数は最小2・最大6で、ステップスケーリングのポリシーを2つ(増やす`scale-out`、減らす`scale-in`)設定している。
+
+![サービスのAuto Scaling](./images/step10-autoscaling.png)
+
+増やす側のCloudWatchアラーム。サービス全体の平均CPU使用率を1分ごとに見て、70%を超える状態が2回続くとアラーム状態になり、`scale-out`のポリシーでタスクを1つ増やす。確認したときは負荷がないため「OK」になっている。
+
+![CPU使用率が高いときのアラーム](./images/step10-alarm-high.png)
+
+減らす側のCloudWatchアラーム。30%を下回る状態が5回続くとアラーム状態になり、`scale-in`のポリシーでタスクを1つ減らす。確認したときは負荷がないため「アラーム状態」になっているが、すでに最小の2つのため、タスクはそれ以上減らない。
+
+![CPU使用率が低いときのアラーム](./images/step10-alarm-low.png)
+
+**合格基準を満たしている理由**
+
+| 要件 | 設定 |
+|---|---|
+| 最小コンテナ数: 2 | Auto Scalingの最小タスク数を2にした |
+| 最大コンテナ数: 6 | Auto Scalingの最大タスク数を6にした |
+| スケールアウトの契機: CPU使用率が70%を超えたとき | `cpu-high`アラーム(CPUUtilization > 70)が`scale-out`ポリシー(+1)を動かす |
+| スケールインの契機: CPU使用率が30%を下回ったとき | `cpu-low`アラーム(CPUUtilization < 30)が`scale-in`ポリシー(-1)を動かす |
+
+想定する増減の流れ:
+
+- 需要が増えたとき: アクセスが増えてGo APIの平均CPU使用率が70%を超える状態が2分続くと、タスクが1つ増える。増えたあと60秒(クールダウン)待ってもまだ70%を超えていれば、さらに1つ増やす。最大6つまで増える
+- 需要が減ったとき: 平均CPU使用率が30%を下回る状態が5分続くと、タスクが1つ減る。120秒待ってもまだ下回っていれば、さらに1つ減らす。最小の2つより少なくはならない
+
+減らす側は、増やす側より判定を長く(5分)、待ち時間も長く(120秒)した。一時的にアクセスが途切れただけで減らし、すぐまた増やす、という繰り返しを防ぐため。
+
+ターゲット追跡(目標のCPU使用率を1つ決める方式)ではなく、ステップスケーリングにしたのは、要件の「70%を超えたら増やす」「30%を下回ったら減らす」という2つのしきい値を、そのまま設定として表せるため。
 
 ## 5. まとめ
 
@@ -34,16 +170,17 @@ TODO
 
 ## 付録: 構築手順と設定値
 
-削除したあとに作り直せるよう、手順を残す。リソースはCloudFormationのテンプレート([infra/cloudformation/](../../infra/cloudformation/))で作り、コマンドはすべてAWSコンソールのCloudShellで実行する。
+削除したあとに作り直せるよう、手順を残す。リソースはCloudFormationのテンプレート([infra/cloudformation/](../../infra/cloudformation/))で作り、コマンドは手元のMac(AWS CLIの認証設定済み)のターミナルで実行する。RDSにつなぐ必要があるテーブルの作成だけは、VPCの中で起動したCloudShellで行う。
 
 ### 方針
 
 | 項目 | Step8 | Step10 |
 |---|---|---|
 | リージョン | 東京(ap-northeast-1) | 大阪(ap-northeast-3)。共有アカウントの東京リージョンは、ほかの参加者のVPCでVPCの上限(1リージョンあたり5つ)に達していて作れなかった。AZは3a・3cを使う |
-| 作り方 | コンソールで1つずつ手作業 | CloudFormation。4つのスタックに分け、CloudShellから`aws cloudformation deploy`で作る |
+| 作り方 | コンソールで1つずつ手作業 | CloudFormation。4つのスタックに分け、ターミナルから`aws cloudformation deploy`で作る |
 | アプリを動かす場所 | EC2(Auto Scalingグループ) | ECS on Fargate(サービス) |
-| アプリの準備 | EC2の起動時にユーザーデータでビルド | CloudShellで一度だけビルドしてECRにpushし、起動時はイメージを取得するだけ |
+| アプリの準備 | EC2の起動時にユーザーデータでビルド | 手元のMacで一度だけビルドしてECRにpushし、起動時はイメージを取得するだけ |
+| CPUの種類 | x86_64(t3.micro) | ARM64(Graviton)。Apple SiliconのMacでビルドしたイメージがそのまま動き、x86より安い |
 | Next.jsを置くサブネット | パブリック | APP用プライベート(Go APIと同じ)。外へはNAT経由で出る |
 | ターゲットグループのターゲットの種類 | インスタンス | IPアドレス(Fargateはタスクごとに自分のIPアドレスを持つため) |
 | 秘密情報の渡し方 | ユーザーデータがParameter Storeを読み、接続文字列を組み立てる | タスク定義の「シークレット」で、Parameter Storeの値を環境変数として渡す。接続文字列は丸ごと1つのパラメータに入れる |
@@ -65,17 +202,15 @@ TODO
 
 ### 0. 事前準備
 
-- テンプレートと`frontend/Dockerfile`を含むコミットをGitHubにpushしておく(CloudShellはGitHubからコードを取得する)
-- AWSコンソールの右上のリージョンを「アジアパシフィック(大阪)」にしてから、画面右上のアイコンでCloudShellを開く
-- CloudShellで、コードを取得してリージョンを指定する
+- Macに、AWS CLI(`aws`コマンド)とDocker Desktopが入っていて、`aws sts get-caller-identity`で自分のアカウントが表示されること
+- ターミナルでリポジトリのフォルダに移動し、リージョンを大阪に指定する
 
   ```bash
-  git clone https://github.com/soshimatsumae/devops-camp.git
-  cd devops-camp
+  cd ~/work/devops-camp
   export AWS_REGION=ap-northeast-3
   ```
 
-CloudShellを開き直したときは、`cd devops-camp`と`export AWS_REGION=ap-northeast-3`をもう一度実行する。
+`export`はそのターミナルのタブの中でだけ有効。新しいタブを開いたら、もう一度実行する(忘れると、AWS CLIの既定のリージョンに作られてしまう)。
 
 ### 1. 秘密情報をParameter Storeに登録する
 
@@ -101,7 +236,7 @@ aws cloudformation deploy --stack-name smatsumae-devops-camp-ecr --template-file
 aws cloudformation deploy --stack-name smatsumae-devops-camp-database --template-file infra/cloudformation/database.yaml
 ```
 
-コマンドは作成が終わるまで戻ってこない。待つ間にCloudShellのタブをもう1つ開き(「+」→「New tab」)、4を進める。
+コマンドは作成が終わるまで戻ってこない。待つ間にターミナルのタブをもう1つ開き、0の`cd`と`export`をしてから4を進める。
 
 ### 4. イメージをビルドしてECRにpushする
 
@@ -115,9 +250,6 @@ aws ecr get-login-password | docker login --username AWS --password-stdin "$REGI
 
 docker build -t "$REGISTRY/smatsumae-devops-camp-api:$TAG" .
 docker push "$REGISTRY/smatsumae-devops-camp-api:$TAG"
-
-# CloudShellはディスクが小さいため、Next.jsをビルドする前に不要なイメージを消して空きを作る
-docker system prune -af
 
 # APIの接続先を空にしてビルドする。画面は /tasks のような相対パスで、開いているALBへリクエストを送る
 docker build --build-arg NEXT_PUBLIC_API_BASE_URL= -t "$REGISTRY/smatsumae-devops-camp-web:$TAG" frontend
