@@ -1,0 +1,31 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Step10 ECR stack. Repositories for the Go API and Next.js images.
+  Create this before building and pushing the images; the app stack needs the images to exist.
+
+Resources:
+  ApiRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: smatsumae-devops-camp-api
+      # pushしたときに既知の脆弱性がないかを自動で調べる
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      # スタックを削除するとき、中のイメージもまとめて消す(イメージが残っているとリポジトリを消せないため)
+      EmptyOnDelete: true
+
+  WebRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: smatsumae-devops-camp-web
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      EmptyOnDelete: true
+
+Outputs:
+  ApiRepositoryUri:
+    Value: !GetAtt ApiRepository.RepositoryUri
+    Export: { Name: smatsumae-devops-camp-ApiRepositoryUri }
+  WebRepositoryUri:
+    Value: !GetAtt WebRepository.RepositoryUri
+    Export: { Name: smatsumae-devops-camp-WebRepositoryUri }

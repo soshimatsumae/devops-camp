@@ -1,0 +1,45 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Step10 database stack. RDS for MySQL 8.4, Multi-AZ, in the DB subnets.
+  Before creating this stack, put the master password in Parameter Store as /smatsumae-devops-camp/db-password (SecureString).
+
+Resources:
+  DbSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupName: smatsumae-devops-camp-db
+      DBSubnetGroupDescription: DB subnets for the devops-camp RDS
+      SubnetIds:
+        - !ImportValue smatsumae-devops-camp-DbSubnetA
+        - !ImportValue smatsumae-devops-camp-DbSubnetC
+
+  DbInstance:
+    Type: AWS::RDS::DBInstance
+    # スタックを削除したとき、最終スナップショットを作らずに消す(既定はスナップショットを作る)
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      DBInstanceIdentifier: smatsumae-devops-camp-db
+      Engine: mysql
+      # 8.0は標準サポートが終わり延長サポートの追加料金がかかるため、8.4にする(Step8と同じ)
+      EngineVersion: "8.4"
+      EngineLifecycleSupport: open-source-rds-extended-support-disabled
+      DBInstanceClass: db.t3.micro
+      AllocatedStorage: "20"
+      StorageType: gp3
+      MultiAZ: true
+      # 作成時にこの名前のデータベースを作る(CREATE DATABASE を手で実行しなくてよい)
+      DBName: devops_camp
+      MasterUsername: admin
+      # Parameter Storeの値を、作成時にCloudFormationが読み取る。パスワードはテンプレートにもスタックの画面にも残らない
+      MasterUserPassword: "{{resolve:ssm-secure:/smatsumae-devops-camp/db-password}}"
+      DBSubnetGroupName: !Ref DbSubnetGroup
+      VPCSecurityGroups:
+        - !ImportValue smatsumae-devops-camp-DbSecurityGroup
+      PubliclyAccessible: false
+      DeletionProtection: false
+
+Outputs:
+  DbEndpoint:
+    Value: !GetAtt DbInstance.Endpoint.Address
+    Export: { Name: smatsumae-devops-camp-DbEndpoint }

@@ -1,0 +1,283 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Step10 network stack. VPC, subnets (public / app / db x 2 AZ), NAT gateway (1 AZ only), security groups.
+  Same layout as the Step8 console build (docs/assignment/step8.md appendix 1-2).
+
+Parameters:
+  AzA:
+    Type: AWS::EC2::AvailabilityZone::Name
+    Default: ap-northeast-3a
+    Description: 1つ目のAZ。NATゲートウェイもここに置く
+  AzC:
+    Type: AWS::EC2::AvailabilityZone::Name
+    Default: ap-northeast-3c
+    Description: 2つ目のAZ
+
+Resources:
+  # ---------- VPC ----------
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      # RDSのエンドポイントなど、VPC内で名前からIPアドレスを引けるようにする
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - { Key: Name, Value: devops-camp }
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - { Key: Name, Value: devops-camp-igw }
+
+  InternetGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  # ---------- サブネット ----------
+  # パブリック: ALBとNATゲートウェイ
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Ref AzA
+      CidrBlock: 10.0.0.0/20
+      Tags:
+        - { Key: Name, Value: devops-camp-public-3a }
+
+  PublicSubnetC:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Ref AzC
+      CidrBlock: 10.0.16.0/20
+      Tags:
+        - { Key: Name, Value: devops-camp-public-3c }
+
+  # APP用プライベート: Go API・Next.jsのタスク(コンテナ)。外へはNAT経由で出る
+  AppSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Ref AzA
+      CidrBlock: 10.0.128.0/20
+      Tags:
+        - { Key: Name, Value: devops-camp-app-3a }
+
+  AppSubnetC:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Ref AzC
+      CidrBlock: 10.0.144.0/20
+      Tags:
+        - { Key: Name, Value: devops-camp-app-3c }
+
+  # DB用プライベート: RDS。外へは出ない
+  DbSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Ref AzA
+      CidrBlock: 10.0.160.0/20
+      Tags:
+        - { Key: Name, Value: devops-camp-db-3a }
+
+  DbSubnetC:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Ref AzC
+      CidrBlock: 10.0.176.0/20
+      Tags:
+        - { Key: Name, Value: devops-camp-db-3c }
+
+  # ---------- ルートテーブル ----------
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - { Key: Name, Value: devops-camp-rtb-public }
+
+  PublicDefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnetARouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetA
+      RouteTableId: !Ref PublicRouteTable
+
+  PublicSubnetCRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetC
+      RouteTableId: !Ref PublicRouteTable
+
+  # NATゲートウェイは費用を抑えるため1つ目のAZにだけ置く(Step8と同じ)
+  NatEip:
+    Type: AWS::EC2::EIP
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      Domain: vpc
+      Tags:
+        - { Key: Name, Value: devops-camp-nat-eip }
+
+  NatGateway:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      SubnetId: !Ref PublicSubnetA
+      AllocationId: !GetAtt NatEip.AllocationId
+      Tags:
+        - { Key: Name, Value: devops-camp-nat-3a }
+
+  AppRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - { Key: Name, Value: devops-camp-rtb-app }
+
+  AppDefaultRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref AppRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway
+
+  AppSubnetARouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref AppSubnetA
+      RouteTableId: !Ref AppRouteTable
+
+  AppSubnetCRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref AppSubnetC
+      RouteTableId: !Ref AppRouteTable
+
+  # DB用サブネットはVPC内の通信だけ(0.0.0.0/0の経路を持たない)
+  DbRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - { Key: Name, Value: devops-camp-rtb-db }
+
+  DbSubnetARouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref DbSubnetA
+      RouteTableId: !Ref DbRouteTable
+
+  DbSubnetCRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref DbSubnetC
+      RouteTableId: !Ref DbRouteTable
+
+  # ---------- セキュリティグループ ----------
+  # アウトバウンドは指定しない(既定のすべて許可)
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: alb-sg
+      GroupDescription: ALB. HTTP 80 from the internet
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0 }
+      Tags:
+        - { Key: Name, Value: alb-sg }
+
+  WebSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: web-sg
+      GroupDescription: Next.js tasks. TCP 3000 from ALB only
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 3000, ToPort: 3000, SourceSecurityGroupId: !Ref AlbSecurityGroup }
+      Tags:
+        - { Key: Name, Value: web-sg }
+
+  ApiSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: api-sg
+      GroupDescription: Go API tasks. TCP 8080 from ALB only
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 8080, ToPort: 8080, SourceSecurityGroupId: !Ref AlbSecurityGroup }
+      Tags:
+        - { Key: Name, Value: api-sg }
+
+  # テーブル作成のときに、VPCの中で起動したCloudShellに付けるセキュリティグループ
+  DbClientSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: db-client-sg
+      GroupDescription: CloudShell (VPC environment) used to run schema.sql. No inbound
+      VpcId: !Ref Vpc
+      Tags:
+        - { Key: Name, Value: db-client-sg }
+
+  DbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: db-sg
+      GroupDescription: RDS. MySQL 3306 from Go API tasks and the schema client
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 3306, ToPort: 3306, SourceSecurityGroupId: !Ref ApiSecurityGroup }
+        - { IpProtocol: tcp, FromPort: 3306, ToPort: 3306, SourceSecurityGroupId: !Ref DbClientSecurityGroup }
+      Tags:
+        - { Key: Name, Value: db-sg }
+
+# ほかのスタック(database・app)から使う値。エクスポート名はアカウント・リージョン内で重複できないため、smatsumae- を付ける
+Outputs:
+  VpcId:
+    Value: !Ref Vpc
+    Export: { Name: smatsumae-devops-camp-VpcId }
+  PublicSubnetA:
+    Value: !Ref PublicSubnetA
+    Export: { Name: smatsumae-devops-camp-PublicSubnetA }
+  PublicSubnetC:
+    Value: !Ref PublicSubnetC
+    Export: { Name: smatsumae-devops-camp-PublicSubnetC }
+  AppSubnetA:
+    Value: !Ref AppSubnetA
+    Export: { Name: smatsumae-devops-camp-AppSubnetA }
+  AppSubnetC:
+    Value: !Ref AppSubnetC
+    Export: { Name: smatsumae-devops-camp-AppSubnetC }
+  DbSubnetA:
+    Value: !Ref DbSubnetA
+    Export: { Name: smatsumae-devops-camp-DbSubnetA }
+  DbSubnetC:
+    Value: !Ref DbSubnetC
+    Export: { Name: smatsumae-devops-camp-DbSubnetC }
+  AlbSecurityGroup:
+    Value: !Ref AlbSecurityGroup
+    Export: { Name: smatsumae-devops-camp-AlbSecurityGroup }
+  WebSecurityGroup:
+    Value: !Ref WebSecurityGroup
+    Export: { Name: smatsumae-devops-camp-WebSecurityGroup }
+  ApiSecurityGroup:
+    Value: !Ref ApiSecurityGroup
+    Export: { Name: smatsumae-devops-camp-ApiSecurityGroup }
+  DbSecurityGroup:
+    Value: !Ref DbSecurityGroup
+    Export: { Name: smatsumae-devops-camp-DbSecurityGroup }
+  DbClientSecurityGroup:
+    Value: !Ref DbClientSecurityGroup
+    Export: { Name: smatsumae-devops-camp-DbClientSecurityGroup }

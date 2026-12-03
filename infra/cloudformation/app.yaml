@@ -1,0 +1,341 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Step10 app stack. Task execution role, ALB (path routing), ECS cluster on Fargate,
+  Go API / Next.js services, and step scaling for the Go API (min 2, max 6, CPU >70% +1, <30% -1).
+  Before creating this stack: push both images to ECR with ImageTag, create /smatsumae-devops-camp/mysql-dsn
+  and /smatsumae-devops-camp/jwt-secret in Parameter Store, and run schema.sql on the RDS.
+
+Parameters:
+  ImageTag:
+    Type: String
+    Description: ECRにpushしたイメージのタグ(git rev-parse --short HEAD の値)。全タスクがこのバージョンで動く
+
+Resources:
+  # ---------- ログ ----------
+  # コンテナの標準出力(Go APIのログなど)をCloudWatch Logsに送る
+  ApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /ecs/smatsumae-devops-camp-api
+      RetentionInDays: 7
+
+  WebLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /ecs/smatsumae-devops-camp-web
+      RetentionInDays: 7
+
+  # ---------- IAM ----------
+  # タスク実行ロール: ECSがタスクを起動するときに使う権限。
+  # ECRからイメージを取得し、CloudWatch Logsにログを書き、Parameter Storeから秘密情報を読む
+  TaskExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: smatsumae-devops-camp-ecs-execution-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: read-devops-camp-parameters
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ssm:GetParameters
+                Resource: !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/smatsumae-devops-camp/*
+
+  # ---------- ALB ----------
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: smatsumae-devops-camp-alb
+      Scheme: internet-facing
+      Type: application
+      Subnets:
+        - !ImportValue smatsumae-devops-camp-PublicSubnetA
+        - !ImportValue smatsumae-devops-camp-PublicSubnetC
+      SecurityGroups:
+        - !ImportValue smatsumae-devops-camp-AlbSecurityGroup
+
+  # Fargateのタスクはそれぞれ自分のIPアドレスを持つため、ターゲットの種類は ip にする(Step8のEC2は instance)
+  ApiTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: smatsumae-devops-camp-api-tg
+      TargetType: ip
+      Protocol: HTTP
+      Port: 8080
+      VpcId: !ImportValue smatsumae-devops-camp-VpcId
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 30
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher: { HttpCode: "200" }
+      # タスクを止めるとき、処理中のリクエストを待つ時間(既定300秒は長いので短くする)
+      TargetGroupAttributes:
+        - { Key: deregistration_delay.timeout_seconds, Value: "30" }
+
+  WebTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: smatsumae-devops-camp-web-tg
+      TargetType: ip
+      Protocol: HTTP
+      Port: 3000
+      VpcId: !ImportValue smatsumae-devops-camp-VpcId
+      HealthCheckPath: /
+      HealthCheckIntervalSeconds: 30
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher: { HttpCode: "200" }
+      TargetGroupAttributes:
+        - { Key: deregistration_delay.timeout_seconds, Value: "30" }
+
+  # 既定ではNext.jsへ送り、APIのパスだけGo APIへ送る(Step8と同じ振り分け)
+  HttpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Protocol: HTTP
+      Port: 80
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref WebTargetGroup
+
+  ApiListenerRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref HttpListener
+      Priority: 10
+      Conditions:
+        - Field: path-pattern
+          PathPatternConfig:
+            Values: ["/health", "/auth/*", "/tasks*", "/lists*"]
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref ApiTargetGroup
+
+  # ---------- ECS ----------
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: smatsumae-devops-camp-cluster
+
+  # タスク定義: どのイメージを、どれだけのCPU・メモリで、どんな環境変数で動かすか
+  ApiTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: smatsumae-devops-camp-api
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: "256"
+      Memory: "512"
+      RuntimePlatform:
+        OperatingSystemFamily: LINUX
+        CpuArchitecture: X86_64
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      ContainerDefinitions:
+        - Name: api
+          Image: !Sub
+            - "${Uri}:${ImageTag}"
+            - Uri: !ImportValue smatsumae-devops-camp-ApiRepositoryUri
+          Essential: true
+          PortMappings:
+            - { ContainerPort: 8080, Protocol: tcp }
+          Environment:
+            - { Name: APP_ENV, Value: production }
+            - { Name: PORT, Value: "8080" }
+          # Parameter Storeの値を、起動時に環境変数として渡す。値はタスク定義の画面にも表示されない
+          Secrets:
+            - Name: MYSQL_DSN
+              ValueFrom: !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/smatsumae-devops-camp/mysql-dsn
+            - Name: JWT_SECRET
+              ValueFrom: !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/smatsumae-devops-camp/jwt-secret
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref ApiLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: api
+
+  # Next.jsのAPIの接続先はビルド時に空にして埋め込み済み(相対パスでALBへ送る)。実行時の設定はない
+  WebTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: smatsumae-devops-camp-web
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: "256"
+      Memory: "512"
+      RuntimePlatform:
+        OperatingSystemFamily: LINUX
+        CpuArchitecture: X86_64
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      ContainerDefinitions:
+        - Name: web
+          Image: !Sub
+            - "${Uri}:${ImageTag}"
+            - Uri: !ImportValue smatsumae-devops-camp-WebRepositoryUri
+          Essential: true
+          PortMappings:
+            - { ContainerPort: 3000, Protocol: tcp }
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref WebLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: web
+
+  # サービス: タスクを指定した数だけ動かし続け、止まったら作り直し、ALBのターゲットに登録する
+  ApiService:
+    Type: AWS::ECS::Service
+    DependsOn: ApiListenerRule
+    Properties:
+      ServiceName: smatsumae-devops-camp-api
+      Cluster: !Ref Cluster
+      LaunchType: FARGATE
+      TaskDefinition: !Ref ApiTaskDefinition
+      DesiredCount: 2
+      # タスクが起動してから、ALBのヘルスチェックの結果で入れ替えを始めるまでの猶予
+      HealthCheckGracePeriodSeconds: 60
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 100
+        MaximumPercent: 200
+        # 新しいタスクが起動に失敗し続けたら、デプロイを止めて前の状態に戻す
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          # 2つのAZのAPP用プライベートサブネットに分けて置く。パブリックIPは付けない
+          Subnets:
+            - !ImportValue smatsumae-devops-camp-AppSubnetA
+            - !ImportValue smatsumae-devops-camp-AppSubnetC
+          SecurityGroups:
+            - !ImportValue smatsumae-devops-camp-ApiSecurityGroup
+          AssignPublicIp: DISABLED
+      LoadBalancers:
+        - ContainerName: api
+          ContainerPort: 8080
+          TargetGroupArn: !Ref ApiTargetGroup
+
+  WebService:
+    Type: AWS::ECS::Service
+    DependsOn: HttpListener
+    Properties:
+      ServiceName: smatsumae-devops-camp-web
+      Cluster: !Ref Cluster
+      LaunchType: FARGATE
+      TaskDefinition: !Ref WebTaskDefinition
+      DesiredCount: 2
+      HealthCheckGracePeriodSeconds: 60
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 100
+        MaximumPercent: 200
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          Subnets:
+            - !ImportValue smatsumae-devops-camp-AppSubnetA
+            - !ImportValue smatsumae-devops-camp-AppSubnetC
+          SecurityGroups:
+            - !ImportValue smatsumae-devops-camp-WebSecurityGroup
+          AssignPublicIp: DISABLED
+      LoadBalancers:
+        - ContainerName: web
+          ContainerPort: 3000
+          TargetGroupArn: !Ref WebTargetGroup
+
+  # ---------- スケーリング(Go API) ----------
+  # 課題の要件: 最小2・最大6、CPU使用率が70%を超えたら増やし、30%を下回ったら減らす
+  ApiScalableTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      ServiceNamespace: ecs
+      ScalableDimension: ecs:service:DesiredCount
+      ResourceId: !Sub service/${Cluster}/${ApiService.Name}
+      MinCapacity: 2
+      MaxCapacity: 6
+
+  ApiScaleOutPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: smatsumae-devops-camp-api-scale-out
+      PolicyType: StepScaling
+      ScalingTargetId: !Ref ApiScalableTarget
+      StepScalingPolicyConfiguration:
+        AdjustmentType: ChangeInCapacity
+        # 増やしたあと、次に増やすまで待つ秒数(新しいタスクが起動して負荷が分散するのを待つ)
+        Cooldown: 60
+        MetricAggregationType: Average
+        StepAdjustments:
+          # しきい値(70%)以上のとき、タスクを1つ増やす
+          - MetricIntervalLowerBound: 0
+            ScalingAdjustment: 1
+
+  ApiScaleInPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: smatsumae-devops-camp-api-scale-in
+      PolicyType: StepScaling
+      ScalingTargetId: !Ref ApiScalableTarget
+      StepScalingPolicyConfiguration:
+        AdjustmentType: ChangeInCapacity
+        # 減らすのは増やすより慎重にする(減らしすぎてすぐまた増やす、を防ぐ)
+        Cooldown: 120
+        MetricAggregationType: Average
+        StepAdjustments:
+          # しきい値(30%)未満のとき、タスクを1つ減らす
+          - MetricIntervalUpperBound: 0
+            ScalingAdjustment: -1
+
+  # CloudWatchアラーム: サービス全体の平均CPU使用率を1分ごとに見て、条件が続いたらスケーリングポリシーを動かす
+  ApiCpuHighAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: smatsumae-devops-camp-api-cpu-high
+      AlarmDescription: Go API average CPU > 70% for 2 minutes -> add 1 task
+      Namespace: AWS/ECS
+      MetricName: CPUUtilization
+      Dimensions:
+        - { Name: ClusterName, Value: !Ref Cluster }
+        - { Name: ServiceName, Value: !GetAtt ApiService.Name }
+      Statistic: Average
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 70
+      ComparisonOperator: GreaterThanThreshold
+      AlarmActions:
+        - !Ref ApiScaleOutPolicy
+
+  ApiCpuLowAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: smatsumae-devops-camp-api-cpu-low
+      AlarmDescription: Go API average CPU < 30% for 5 minutes -> remove 1 task (never below 2)
+      Namespace: AWS/ECS
+      MetricName: CPUUtilization
+      Dimensions:
+        - { Name: ClusterName, Value: !Ref Cluster }
+        - { Name: ServiceName, Value: !GetAtt ApiService.Name }
+      Statistic: Average
+      Period: 60
+      EvaluationPeriods: 5
+      Threshold: 30
+      ComparisonOperator: LessThanThreshold
+      AlarmActions:
+        - !Ref ApiScaleInPolicy
+
+Outputs:
+  AlbDnsName:
+    Description: 動作確認に使うURLのホスト名(http://<この値>/health)
+    Value: !GetAtt LoadBalancer.DNSName
