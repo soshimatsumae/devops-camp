@@ -17,6 +17,7 @@ import (
 	"github.com/smatsumae/devops-camp/internal/httpx"
 )
 
+// main はAPIサーバーを起動する。設定を読み込み、DBに接続してから、HTTPサーバーを立ち上げる。
 func main() {
 	cfg, err := config.Load()
 	if err != nil {
