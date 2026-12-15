@@ -1,0 +1,155 @@
+name: Backend CI/CD
+
+# Go API のコードに関係するファイルが main に push されたときだけ動く
+on:
+  push:
+    branches: [main]
+    paths:
+      - "main.go"
+      - "internal/**"
+      - "go.mod"
+      - "go.sum"
+      - "schema.sql"
+      - "Dockerfile"
+      - ".dockerignore"
+      - ".github/workflows/backend.yml"
+  # 手動でも実行できる(Actionsの画面の「Run workflow」)
+  workflow_dispatch:
+
+env:
+  AWS_REGION: ap-northeast-3
+  ECR_REPOSITORY: smatsumae-devops-camp-api
+  ECS_CLUSTER: smatsumae-devops-camp-cluster
+  ECS_SERVICE: smatsumae-devops-camp-api
+  CONTAINER_NAME: api
+
+# 同時に2つのデプロイが走らないようにする(後から来たものは、先のものが終わるまで待つ)
+concurrency:
+  group: backend-deploy
+  cancel-in-progress: false
+
+jobs:
+  # ① 静的解析と自動テスト。ここが失敗したら、デプロイには進まない
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    # 結合テスト用のMySQL。ジョブと一緒に起動し、終わったら捨てられる(パスワードはこのテスト専用の使い捨て)
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: test-only-password
+          MYSQL_DATABASE: devops_camp_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -ptest-only-password"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: フォーマットチェック(gofmt)
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "フォーマットが崩れているファイル:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: 静的解析(go vet)
+        run: go vet ./...
+
+      - name: 静的解析(staticcheck)
+        run: |
+          go install honnef.co/go/tools/cmd/staticcheck@2026.2.2
+          staticcheck ./...
+
+      - name: 自動テスト(単体テスト+MySQLを使う結合テスト)
+        env:
+          TEST_MYSQL_DSN: root:test-only-password@tcp(127.0.0.1:3306)/devops_camp_test?parseTime=true&charset=utf8mb4
+        run: go test -count=1 -v ./...
+
+  # ② イメージをビルドしてECRにpushし、ECSにBlue/Greenでデプロイする(mainへのpushのときだけ)
+  deploy:
+    needs: check
+    if: github.ref == 'refs/heads/main'
+    # タスクはARM64なので、ARM64のマシンでビルドする(変換が要らず、速い)
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      id-token: write # OIDCでAWSにログインするために必要
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: AWSにログイン(OIDC。アクセスキーは使わない)
+        uses: aws-actions/configure-aws-credentials@v6.3.2
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: ECRにログイン
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2.2.1
+
+      - name: イメージをビルドしてECRにpush(タグはコミットのID)
+        id: build
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+        run: |
+          TAG="${GITHUB_SHA::7}"
+          IMAGE="$REGISTRY/$ECR_REPOSITORY:$TAG"
+          docker build -t "$IMAGE" .
+          docker push "$IMAGE"
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+
+      - name: 今のタスク定義を取得
+        run: |
+          aws ecs describe-task-definition \
+            --task-definition "$ECS_SERVICE" \
+            --query taskDefinition > task-definition.json
+
+      - name: タスク定義のイメージだけを新しいものに差し替え
+        id: render
+        uses: aws-actions/amazon-ecs-render-task-definition@v1.9.1
+        with:
+          task-definition: task-definition.json
+          container-name: ${{ env.CONTAINER_NAME }}
+          image: ${{ steps.build.outputs.image }}
+
+      - name: ECSにデプロイ(Blue/Green)
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2.6.4
+        with:
+          task-definition: ${{ steps.render.outputs.task-definition }}
+          service: ${{ env.ECS_SERVICE }}
+          cluster: ${{ env.ECS_CLUSTER }}
+          wait-for-service-stability: true
+          wait-for-minutes: 30
+
+      # デプロイ後の疎通確認。公開URLに対して、このアプリの仕様どおりに応答するかを確かめる
+      - name: 疎通確認(公開URL)
+        env:
+          APP_URL: ${{ vars.APP_URL }}
+        run: |
+          set -eu
+          check() {
+            expected="$1"; path="$2"
+            actual=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$APP_URL$path")
+            echo "GET $path -> $actual (期待: $expected)"
+            [ "$actual" = "$expected" ]
+          }
+          # ヘルスチェック: 200
+          check 200 /health
+          # 認証が必要なAPIにトークンなしで送ると、401が返る(APIまで届いており、認証が効いている)
+          check 401 /tasks
+          check 401 /lists

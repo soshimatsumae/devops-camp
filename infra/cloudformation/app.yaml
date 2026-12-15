@@ -98,7 +98,59 @@ Resources:
       TargetGroupAttributes:
         - { Key: deregistration_delay.timeout_seconds, Value: "30" }
 
-  # 既定ではNext.jsへ送り、APIのパスだけGo APIへ送る(Step8と同じ振り分け)
+  # ---------- Blue/Green用の2つ目のターゲットグループ(Step11) ----------
+  # Blue/Greenでは、今動いている側(blue)と、新しい版を起動して確認する側(green)の2組のターゲットグループを使う。
+  # どちらが今の本番かはデプロイのたびに入れ替わる。設定は1組目と同じにする
+  ApiTargetGroupAlt:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: smatsumae-devops-camp-api-tg-alt
+      TargetType: ip
+      Protocol: HTTP
+      Port: 8080
+      VpcId: !ImportValue smatsumae-devops-camp-VpcId
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 30
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher: { HttpCode: "200" }
+      TargetGroupAttributes:
+        - { Key: deregistration_delay.timeout_seconds, Value: "30" }
+
+  WebTargetGroupAlt:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: smatsumae-devops-camp-web-tg-alt
+      TargetType: ip
+      Protocol: HTTP
+      Port: 3000
+      VpcId: !ImportValue smatsumae-devops-camp-VpcId
+      HealthCheckPath: /
+      HealthCheckIntervalSeconds: 30
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher: { HttpCode: "200" }
+      TargetGroupAttributes:
+        - { Key: deregistration_delay.timeout_seconds, Value: "30" }
+
+  # ECSがALBの振り分け先を書き換えるときに使うロール(Blue/Greenの切り替えに必要)
+  EcsInfrastructureRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: smatsumae-devops-camp-ecs-infrastructure-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonECSInfrastructureRolePolicyForLoadBalancers
+
+  # 既定の動作は「該当なし」にして、Next.jsへの振り分けもAPIと同じ「ルール」で書く。
+  # Blue/Greenでは、ECSが書き換えられるのはリスナーの既定の動作ではなく「ルール」のため
   HttpListener:
     Type: AWS::ElasticLoadBalancingV2::Listener
     Properties:
@@ -106,9 +158,14 @@ Resources:
       Protocol: HTTP
       Port: 80
       DefaultActions:
-        - Type: forward
-          TargetGroupArn: !Ref WebTargetGroup
+        - Type: fixed-response
+          FixedResponseConfig:
+            StatusCode: "404"
+            ContentType: text/plain
+            MessageBody: not found
 
+  # Go API用: 2つのターゲットグループを並べ、重みで振り分け先を決める(切り替え前は blue が100、green が0)。
+  # この重みはデプロイのたびにECSが書き換える
   ApiListenerRule:
     Type: AWS::ElasticLoadBalancingV2::ListenerRule
     Properties:
@@ -120,7 +177,27 @@ Resources:
             Values: ["/health", "/auth/*", "/tasks*", "/lists*"]
       Actions:
         - Type: forward
-          TargetGroupArn: !Ref ApiTargetGroup
+          ForwardConfig:
+            TargetGroups:
+              - { TargetGroupArn: !Ref ApiTargetGroup, Weight: 100 }
+              - { TargetGroupArn: !Ref ApiTargetGroupAlt, Weight: 0 }
+
+  # Next.js用: APIのパス以外のすべて(優先度はAPIより後)
+  WebListenerRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref HttpListener
+      Priority: 20
+      Conditions:
+        - Field: path-pattern
+          PathPatternConfig:
+            Values: ["/*"]
+      Actions:
+        - Type: forward
+          ForwardConfig:
+            TargetGroups:
+              - { TargetGroupArn: !Ref WebTargetGroup, Weight: 100 }
+              - { TargetGroupArn: !Ref WebTargetGroupAlt, Weight: 0 }
 
   # ---------- ECS ----------
   Cluster:
@@ -197,7 +274,6 @@ Resources:
   # サービス: タスクを指定した数だけ動かし続け、止まったら作り直し、ALBのターゲットに登録する
   ApiService:
     Type: AWS::ECS::Service
-    DependsOn: ApiListenerRule
     Properties:
       ServiceName: smatsumae-devops-camp-api
       Cluster: !Ref Cluster
@@ -209,10 +285,11 @@ Resources:
       DeploymentConfiguration:
         MinimumHealthyPercent: 100
         MaximumPercent: 200
-        # 新しいタスクが起動に失敗し続けたら、デプロイを止めて前の状態に戻す
-        DeploymentCircuitBreaker:
-          Enable: true
-          Rollback: true
+        # Blue/Green: 新しい版(green)を並べて起動し、ヘルスチェックが通ってから振り分けを切り替える。
+        # 切り替えたあと5分間は旧版(blue)を残し、問題があればすぐ戻せる。
+        # (デプロイサーキットブレーカーは、ローリング更新専用なので設定しない)
+        Strategy: BLUE_GREEN
+        BakeTimeInMinutes: 5
       NetworkConfiguration:
         AwsvpcConfiguration:
           # 2つのAZのAPP用プライベートサブネットに分けて置く。パブリックIPは付けない
@@ -226,10 +303,13 @@ Resources:
         - ContainerName: api
           ContainerPort: 8080
           TargetGroupArn: !Ref ApiTargetGroup
+          AdvancedConfiguration:
+            AlternateTargetGroupArn: !Ref ApiTargetGroupAlt
+            ProductionListenerRule: !Ref ApiListenerRule
+            RoleArn: !GetAtt EcsInfrastructureRole.Arn
 
   WebService:
     Type: AWS::ECS::Service
-    DependsOn: HttpListener
     Properties:
       ServiceName: smatsumae-devops-camp-web
       Cluster: !Ref Cluster
@@ -240,9 +320,8 @@ Resources:
       DeploymentConfiguration:
         MinimumHealthyPercent: 100
         MaximumPercent: 200
-        DeploymentCircuitBreaker:
-          Enable: true
-          Rollback: true
+        Strategy: BLUE_GREEN
+        BakeTimeInMinutes: 5
       NetworkConfiguration:
         AwsvpcConfiguration:
           Subnets:
@@ -255,6 +334,10 @@ Resources:
         - ContainerName: web
           ContainerPort: 3000
           TargetGroupArn: !Ref WebTargetGroup
+          AdvancedConfiguration:
+            AlternateTargetGroupArn: !Ref WebTargetGroupAlt
+            ProductionListenerRule: !Ref WebListenerRule
+            RoleArn: !GetAtt EcsInfrastructureRole.Arn
 
   # ---------- スケーリング(Go API) ----------
   # 課題の要件: 最小2・最大6、CPU使用率が70%を超えたら増やし、30%を下回ったら減らす

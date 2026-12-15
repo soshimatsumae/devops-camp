@@ -1,0 +1,121 @@
+name: Frontend CI/CD
+
+# frontend/ の中が変わって main に push されたときだけ動く
+on:
+  push:
+    branches: [main]
+    paths:
+      - "frontend/**"
+      - ".github/workflows/frontend.yml"
+  workflow_dispatch:
+
+env:
+  AWS_REGION: ap-northeast-3
+  ECR_REPOSITORY: smatsumae-devops-camp-web
+  ECS_CLUSTER: smatsumae-devops-camp-cluster
+  ECS_SERVICE: smatsumae-devops-camp-web
+  CONTAINER_NAME: web
+
+concurrency:
+  group: frontend-deploy
+  cancel-in-progress: false
+
+jobs:
+  # ① 型チェックとESLint。ここが失敗したら、デプロイには進まない
+  # (フロントエンドの自動テストは未導入。Step6と同じく、型チェックとESLintで品質を確かめる)
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: frontend
+
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      # package-lock.json のとおりに、決まったバージョンを入れる
+      - name: 依存ライブラリのインストール
+        run: npm ci
+
+      - name: 型チェック(tsc)
+        run: npx tsc --noEmit
+
+      - name: 静的解析(ESLint)
+        run: npm run lint
+
+  # ② イメージをビルドしてECRにpushし、ECSにBlue/Greenでデプロイする(mainへのpushのときだけ)
+  deploy:
+    needs: check
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: AWSにログイン(OIDC。アクセスキーは使わない)
+        uses: aws-actions/configure-aws-credentials@v6.3.2
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: ECRにログイン
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2.2.1
+
+      # APIの接続先は空にしてビルドする。ブラウザは、開いているALBへ相対パスでリクエストを送る
+      - name: イメージをビルドしてECRにpush(タグはコミットのID)
+        id: build
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+        run: |
+          TAG="${GITHUB_SHA::7}"
+          IMAGE="$REGISTRY/$ECR_REPOSITORY:$TAG"
+          docker build --build-arg NEXT_PUBLIC_API_BASE_URL= -t "$IMAGE" frontend
+          docker push "$IMAGE"
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+
+      - name: 今のタスク定義を取得
+        run: |
+          aws ecs describe-task-definition \
+            --task-definition "$ECS_SERVICE" \
+            --query taskDefinition > task-definition.json
+
+      - name: タスク定義のイメージだけを新しいものに差し替え
+        id: render
+        uses: aws-actions/amazon-ecs-render-task-definition@v1.9.1
+        with:
+          task-definition: task-definition.json
+          container-name: ${{ env.CONTAINER_NAME }}
+          image: ${{ steps.build.outputs.image }}
+
+      - name: ECSにデプロイ(Blue/Green)
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2.6.4
+        with:
+          task-definition: ${{ steps.render.outputs.task-definition }}
+          service: ${{ env.ECS_SERVICE }}
+          cluster: ${{ env.ECS_CLUSTER }}
+          wait-for-service-stability: true
+          wait-for-minutes: 30
+
+      # デプロイ後の疎通確認。画面が正しく返るかを確かめる
+      - name: 疎通確認(公開URL)
+        env:
+          APP_URL: ${{ vars.APP_URL }}
+        run: |
+          set -eu
+          status=$(curl -s -o page.html -w '%{http_code}' --max-time 10 "$APP_URL/")
+          echo "GET / -> $status (期待: 200)"
+          [ "$status" = "200" ]
+          # 画面のHTMLが返っていること(タイトルを確認する)
+          grep -q "<title>" page.html
+          echo "HTMLのtitleタグを確認した"
