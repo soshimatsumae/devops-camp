@@ -4,10 +4,12 @@ Description: >-
   to push images to ECR and deploy to ECS. No access keys are stored on GitHub.
 
 Parameters:
-  GitHubRepo:
+  # GitHubがOIDCで送る「sub」の先頭部分。最近のリポジトリは、名前ではなく変わらない数字のIDを含む形になる。
+  # 確認方法: gh api repos/<オーナー>/<リポジトリ>/actions/oidc/customization/sub の sub_claim_prefix
+  GitHubSubjectPrefix:
     Type: String
-    Default: soshimatsumae/devops-camp
-    Description: GitHubのリポジトリ(オーナー名/リポジトリ名)。このリポジトリのmainブランチからの実行だけにロールを貸す
+    Default: repo:soshimatsumae@221304807/devops-camp@1369579940
+    Description: このリポジトリからの実行だけにロールを貸すための、subの先頭部分
   GitHubBranch:
     Type: String
     Default: main
@@ -39,7 +41,7 @@ Resources:
               StringEquals:
                 token.actions.githubusercontent.com:aud: sts.amazonaws.com
                 # 指定したリポジトリ・ブランチ(mainへのpush)から動いたワークフローだけに貸す
-                token.actions.githubusercontent.com:sub: !Sub repo:${GitHubRepo}:ref:refs/heads/${GitHubBranch}
+                token.actions.githubusercontent.com:sub: !Sub ${GitHubSubjectPrefix}:ref:refs/heads/${GitHubBranch}
       Policies:
         - PolicyName: deploy-devops-camp
           PolicyDocument:
